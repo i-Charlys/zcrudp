@@ -31,7 +31,7 @@ RUDP_MAX_DATAGRAM_SIZE = 1404
 RUDP_CRYPTO_KEY_BYTES = 32
 RUDP_CRYPTO_OVERHEAD_BYTES = 24
 RUDP_SESSION_ABI_BYTES = 5364
-RUDP_CRYPTO_CTX_ABI_BYTES = 160  # Conservative aligned buffer covering rudp_crypto_ctx_s
+RUDP_CRYPTO_CTX_ABI_BYTES = 512  # Conservative aligned buffer covering rudp_crypto_ctx_s
 
 
 class TfvPacket(ctypes.Union):
@@ -361,7 +361,7 @@ class Crypto:
         if len(shared_key) != RUDP_CRYPTO_KEY_BYTES:
             raise ValueError("shared_key must be exactly 32 bytes")
         self.lib = lib or load_library()
-        self._buf = (ctypes.c_uint64 * 32)()  # 256 bytes, >= rudp_crypto_ctx_s
+        self._buf = (ctypes.c_uint64 * 64)()  # 512 bytes, >= rudp_crypto_ctx_s
         key_arr = (ctypes.c_uint8 * RUDP_CRYPTO_KEY_BYTES).from_buffer_copy(shared_key)
         _check(
             self.lib.rudp_crypto_init(

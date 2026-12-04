@@ -28,8 +28,8 @@ MUTANTS = [
     (
         "crypto-replay-bypass",
         "src/crypto.c",
-        "if ((ctx->rx_replay_bitmap >> diff) & UINT64_C(1)) {",
-        "if (0 && ((ctx->rx_replay_bitmap >> diff) & UINT64_C(1))) {",
+        "if ((ctx->rx_replay_bitmap[w] >> b) & UINT64_C(1)) {",
+        "if (0 && ((ctx->rx_replay_bitmap[w] >> b) & UINT64_C(1))) {",
     ),
     (
         "sack-unsent-validation-bypass",

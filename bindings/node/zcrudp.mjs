@@ -24,7 +24,7 @@ export const RUDP_MAX_DATAGRAM_SIZE = 1404;
 export const RUDP_CRYPTO_KEY_BYTES = 32;
 export const RUDP_CRYPTO_OVERHEAD_BYTES = 24;
 export const RUDP_SESSION_ABI_BYTES = 5364;
-export const RUDP_CRYPTO_CTX_ABI_BYTES = 160;
+export const RUDP_CRYPTO_CTX_ABI_BYTES = 512;
 
 export function resolveLibraryPath(explicitPath) {
   if (explicitPath) return explicitPath;
@@ -179,7 +179,7 @@ export async function loadZcrudp(explicitPath) {
       if (sharedKey.length !== RUDP_CRYPTO_KEY_BYTES) {
         throw new RangeError("sharedKey must be 32 bytes");
       }
-      this._buf = Buffer.alloc(256);
+      this._buf = Buffer.alloc(RUDP_CRYPTO_CTX_ABI_BYTES);
       check(
         rudp_crypto_init(
           this._buf,

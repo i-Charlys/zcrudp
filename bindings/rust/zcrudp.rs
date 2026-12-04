@@ -48,7 +48,7 @@ pub struct RudpSessionStorage {
 
 #[repr(C, align(8))]
 pub struct RudpCryptoCtxStorage {
-    _opaque: [u8; 256], // Covers rudp_crypto_ctx_s
+    _opaque: [u8; 512], // Covers rudp_crypto_ctx_s
 }
 
 extern "C" {
