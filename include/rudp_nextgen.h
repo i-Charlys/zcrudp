@@ -340,6 +340,12 @@ RUDP_EXPORT int rudp_multipath_check_blackhole(rudp_multipath_s *mp,
 RUDP_EXPORT int rudp_gf256_xor_scaled(uint8_t *dst, const uint8_t *src,
                                       size_t len, uint8_t coeff);
 
+/** Forces scalar GF(2^8) path when `force != 0`, or restores runtime SIMD. */
+RUDP_EXPORT void rudp_gf256_set_force_scalar(int force);
+
+/** Returns active GF(2^8) backend name: "AVX2", "SSSE3", "NEON", or "SCALAR". */
+RUDP_EXPORT const char *rudp_gf256_simd_name(void);
+
 /** Optional AEAD seal/open hooks (compatible with rudp_crypto_seal/open). */
 typedef struct {
   int (*seal)(void *ctx, const uint8_t *aad, size_t aad_len, const uint8_t *pt,

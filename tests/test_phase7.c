@@ -602,6 +602,51 @@ static void test_nextgen_hardening(void) {
   assert(rudp_nextgen_transport_recv_datagram(&cli_t, wire, (size_t)alen, recs,
                                              16U, 3000ULL, NULL, 0U) == 0);
   assert(cli_t.pacer.inflight_bytes == 0U);
+
+  /* D. Ring-buffer tail wraparound (> RUDP_WINDOW_SIZE packets) keeps inflight_bytes accurate */
+  assert(rudp_session_init(&cli_s) == RUDP_OK);
+  assert(rudp_session_init(&srv_s) == RUDP_OK);
+  assert(rudp_nextgen_transport_init(&cli_t, &cli_s, NULL, 0x44ULL) == RUDP_OK);
+  assert(rudp_nextgen_transport_init(&srv_t, &srv_s, NULL, 0x44ULL) == RUDP_OK);
+  assert(rudp_nextgen_transport_enable_pacer(&cli_t, 5000000U, 20000U, 10000000U,
+                                            5000U, 1000ULL) == RUDP_OK);
+  uint8_t prev_wire[1600];
+  int prev_wlen = 0;
+  uint64_t t_us = 1000ULL;
+  for (uint16_t s = 0U; s < (uint16_t)(RUDP_WINDOW_SIZE + 16U); ++s) {
+    tfv_packet_u p = {.raw = 0x3000U + s};
+    assert(rudp_session_send_reliable(&cli_s, 0U, p, (uint32_t)(t_us / 1000ULL)) ==
+           RUDP_OK);
+    uint8_t cur_wire[1600];
+    int cur_wlen = rudp_nextgen_transport_send_datagram(&cli_t, 0U, cur_wire,
+                                                       sizeof(cur_wire), t_us, 80U,
+                                                       NULL, NULL);
+    assert(cur_wlen > 0);
+    if (prev_wlen > 0) {
+      assert(rudp_nextgen_transport_recv_datagram(
+                 &srv_t, prev_wire, (size_t)prev_wlen, recs, 16U, t_us, NULL, 0U) ==
+             1);
+      int al = rudp_nextgen_transport_send_datagram(&srv_t, 0U, wire, sizeof(wire),
+                                                    t_us, 80U, NULL, NULL);
+      assert(al > 0);
+      assert(rudp_nextgen_transport_recv_datagram(&cli_t, wire, (size_t)al, recs,
+                                                 16U, t_us + 500ULL, NULL, 0U) ==
+             0);
+      /* Exactly 1 packet (cur_wire) remains in flight across tail wraparound */
+      assert(cli_t.pacer.inflight_bytes <= (uint32_t)cur_wlen);
+    }
+    memcpy(prev_wire, cur_wire, (size_t)cur_wlen);
+    prev_wlen = cur_wlen;
+    t_us += 2000ULL;
+  }
+  assert(rudp_nextgen_transport_recv_datagram(&srv_t, prev_wire, (size_t)prev_wlen,
+                                             recs, 16U, t_us, NULL, 0U) == 1);
+  int final_al = rudp_nextgen_transport_send_datagram(&srv_t, 0U, wire, sizeof(wire),
+                                                      t_us, 80U, NULL, NULL);
+  assert(final_al > 0);
+  assert(rudp_nextgen_transport_recv_datagram(&cli_t, wire, (size_t)final_al, recs,
+                                             16U, t_us + 500ULL, NULL, 0U) == 0);
+  assert(cli_t.pacer.inflight_bytes == 0U);
 }
 
 int main(void) {

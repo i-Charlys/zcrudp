@@ -166,11 +166,41 @@ with the same target names. Profiles link the core transitively. Tests default
 to off when embedded; tools are always opt-in and currently require POSIX.
 
 Options: `BUILD_SHARED_LIBS`, `ZCRUDP_BUILD_PROFILES`, `ZCRUDP_BUILD_TESTS`,
-`ZCRUDP_BUILD_TOOLS`, `ZCRUDP_WARNINGS_AS_ERRORS`. ABI settings
+`ZCRUDP_BUILD_TOOLS`, `ZCRUDP_WARNINGS_AS_ERRORS`, and `ZCRUDP_SIMD`
+(`AUTO|PORTABLE|AVX2|NEON|SCALAR`, or define `ZCRUDP_DISABLE_SIMD=1` to force
+the scalar fallback). ABI settings
 `ZCRUDP_WINDOW_SIZE` (default 64) and `ZCRUDP_MAX_CHANNELS` (default 4) propagate
 to consumers through targets; do not override their corresponding C macros
 independently. Non-default ABIs run the generic window tests, not the existing
 default-specific suite. Assertions remain enabled in Release tests.
+
+### Hardware-Agnostic SIMD & Cross-Architecture Targets
+
+Configure SIMD backend selection explicitly via CMake (or disable vector paths
+with `ZCRUDP_DISABLE_SIMD=1` for strict scalar verification):
+
+```bash
+cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DZCRUDP_SIMD=AUTO
+# Alternatives: -DZCRUDP_SIMD=PORTABLE | AVX2 | NEON | SCALAR
+# Preprocessor override: -DCMAKE_C_FLAGS="-DZCRUDP_DISABLE_SIMD=1"
+```
+
+The C11 core and profile sources (`codec.c`, `reliability.c`, `session.c`,
+`session_rx.c`, `session_tx.c`, `rx.c`, `io.c`, `crypto.c`, `scalar.c`,
+`motion.c`, `stream.c`) have zero OS headers and compile cleanly with strict
+flags (`-std=c11 -O2 -Wall -Wextra -pedantic -Werror`) across `x86_64` and via
+`zig cc` cross-compilation for `aarch64-linux-gnu`, `aarch64-macos`,
+`aarch64-windows-gnu`, and `riscv64-linux-gnu`:
+
+```bash
+for target in aarch64-linux-gnu aarch64-macos aarch64-windows-gnu riscv64-linux-gnu; do
+  for src in src/codec.c src/reliability.c src/session.c src/session_rx.c \
+             src/session_tx.c src/rx.c src/io.c src/crypto.c src/scalar.c \
+             src/motion.c src/stream.c; do
+    zig cc -target "$target" -std=c11 -O2 -Wall -Wextra -pedantic -Werror -Iinclude -c "$src"
+  done
+done
+```
 
 `make test-cmake` verifies installation/relocation, embedding and configuration.
 Linux static/shared builds are tested; this does not certify every compiler or
@@ -384,6 +414,40 @@ These host-specific observations are not performance guarantees for STM32 or
 other targets. CPU frequency, background load, compiler and virtualization affect
 the results. Regenerate on the target host before comparing changes; use the same
 build flags and batch size. Short runs are useful for smoke tests only.
+
+### Sliding-Window FEC Calibration (`zcrudp::nextgen`)
+
+`bench/tune_fec_j2.py` (pure Python 3 standard library) models the exact integer
+EWMA loss detector (`(loss_permille * 7 + sample) / 8`), parity interval mapping
+(`[W, 6, 4, 2]`), Cauchy GF(2^8) encoding, and bounded Gaussian-elimination
+decoder from `src/nextgen.c`, and runs deterministic offline wall-crossing
+(`J_2`-style) threshold calibration over 50,000-packet synthetic Gilbert-Elliott
+burst-loss traces per regime (`W=8`, `beta=0.10`, `seed=20261130`, objective
+`J = E[unrecovered_loss] + beta * E[fec_overhead]`):
+
+```bash
+python bench/tune_fec_j2.py --packets 50000 --window-w 8 --beta 0.10 --seed 20261130
+```
+
+| Regime `(p_loss, burst_len)` | Profile | Raw Loss % | Unrecovered % | FEC Overhead % | Recovery % | Score `J` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `(0.01, 1)` | Baseline `(10, 40, 120)` | 1.014 | 0.000 | 14.142 | 100.00 | 0.014142 |
+| `(0.01, 1)` | `J_2`-Calib `(114, 127, 146)` | 1.014 | 0.020 | 12.634 | 98.03 | 0.012834 |
+| `(0.03, 2)` | Baseline `(10, 40, 120)` | 2.924 | 0.532 | 16.916 | 81.81 | 0.022236 |
+| `(0.03, 2)` | `J_2`-Calib `(114, 127, 146)` | 2.924 | 0.588 | 14.644 | 79.89 | 0.020524 |
+| `(0.05, 3)` | Baseline `(10, 40, 120)` | 5.074 | 2.430 | 19.154 | 52.11 | 0.043454 |
+| `(0.05, 3)` | `J_2`-Calib `(114, 127, 146)` | 5.074 | 2.516 | 16.596 | 50.41 | 0.041756 |
+| `(0.10, 4)` | Baseline `(10, 40, 120)` | 10.150 | 6.628 | 24.402 | 34.70 | 0.090682 |
+| `(0.10, 4)` | `J_2`-Calib `(114, 127, 146)` | 10.150 | 6.530 | 20.840 | 35.67 | 0.086140 |
+| **Mean (4 regimes)** | **Baseline `(10, 40, 120)`** | **-** | **2.397** | **18.654** | **67.15** | **0.042628** |
+| **Mean (4 regimes)** | **`J_2`-Calib `(114, 127, 146)`** | **-** | **2.413** | **16.178** | **66.00** | **0.040314** |
+
+Under `beta = 0.10`, raising the EWMA thresholds from `(10, 40, 120)` to
+`(114, 127, 146)` permille reduces mean FEC parity overhead from `18.654%` to
+`16.178%` (`-2.476` pp) and lowers mean objective `J` by `5.43%`
+(`0.042628 -> 0.040314`), at the trade-off of `+0.016` pp higher mean
+unrecovered loss (`2.397% -> 2.413%`, `67.15% -> 66.00%` recovery) on the mild
+regimes.
 
 ### Host-tool integration tests
 

@@ -962,6 +962,7 @@ static int build_datagram_internal(rudp_session_s *session, uint8_t primary_ack_
               int ret = rudp_pack_record(&prec, out_buf + offset, effective_max - offset);
               if (ret != RUDP_WIRE_RECORD_SIZE) {
                 if (plan) {
+                  rudp_session_cancel_datagram(session, plan);
                   plan->valid = 0U;
                 }
                 return ret;

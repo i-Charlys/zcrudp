@@ -1,6 +1,27 @@
 #include "rudp_nextgen.h"
 #include "rudp_codec.h"
+#include <stdlib.h>
 #include <string.h>
+
+#if !defined(ZCRUDP_SIMD_SCALAR)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
+    defined(_M_IX86)
+#define RUDP_GF256_X86 1
+#if defined(__AVX2__) || defined(__SSSE3__)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#endif
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define RUDP_GF256_AARCH64_NEON 1
+#endif
+#endif
+#endif
 
 #define RUDP_NEXTGEN_MTU_BYTES                                                         \
   (RUDP_DEFAULT_MTU + RUDP_WIRE_DATAGRAM_HEADER_SIZE)
@@ -8,29 +29,22 @@
 static uint8_t gf256_mul(uint8_t a, uint8_t b) {
   uint8_t p = 0U;
   for (unsigned i = 0U; i < 8U; ++i) {
-    uint8_t mask = (uint8_t)(-(int8_t)(b & 1U));
-    p ^= (uint8_t)(a & mask);
+    p ^= (b & 1U) ? a : 0U;
     uint8_t hi = (uint8_t)(a & 0x80U);
-    a = (uint8_t)(a << 1U);
-    if (hi != 0U) {
-      a ^= 0x1DU;
-    }
+    a = (uint8_t)((uint8_t)(a << 1U) ^ (hi ? 0x1DU : 0U));
     b = (uint8_t)(b >> 1U);
   }
   return p;
 }
 
 static uint8_t gf256_inv(uint8_t a) {
-  if (a <= 1U) {
-    return a;
-  }
   uint8_t acc = 1U;
   uint8_t p = a;
   for (unsigned bit = 1U; bit < 8U; ++bit) {
     p = gf256_mul(p, p);
     acc = gf256_mul(acc, p);
   }
-  return acc;
+  return (a <= 1U) ? a : acc;
 }
 
 static inline uint32_t gf256_mul_u32(uint32_t v, uint8_t c) {
@@ -808,16 +822,12 @@ int rudp_sliding_fec_update_loss(rudp_sliding_fec_s *fec, bool lost) {
       (uint16_t)(((uint32_t)fec->loss_permille * 7U + sample) / 8U);
 
   uint8_t interval = fec->window_w;
-  if (fec->loss_permille >= 120U) {
-    interval = 2U;
-  } else if (fec->loss_permille >= 40U) {
-    interval = (fec->window_w > 4U) ? 4U : fec->window_w;
-  } else if (fec->loss_permille >= 10U) {
-    interval = (fec->window_w > 6U) ? 6U : fec->window_w;
-  }
-  if (interval < 2U) {
-    interval = 2U;
-  }
+  uint8_t c6 = (fec->window_w > 6U) ? 6U : fec->window_w;
+  uint8_t c4 = (fec->window_w > 4U) ? 4U : fec->window_w;
+  interval = (fec->loss_permille >= 10U) ? c6 : interval;
+  interval = (fec->loss_permille >= 40U) ? c4 : interval;
+  interval = (fec->loss_permille >= 120U) ? 2U : interval;
+  interval = (interval < 2U) ? 2U : interval;
   fec->parity_interval = interval;
   return RUDP_OK;
 }
@@ -1391,6 +1401,116 @@ int rudp_multipath_check_blackhole(rudp_multipath_s *mp, uint32_t now_ms,
  * 6. Generic-Buffer GF(2^8) Cauchy Coding & Unified NextGen Transport Driver
  * ========================================================================= */
 
+#define GF256_SIMD_SCALAR 0
+#define GF256_SIMD_SSSE3 1
+#define GF256_SIMD_AVX2 2
+#define GF256_SIMD_NEON 3
+
+static int g_gf256_force_scalar = 0;
+static int g_gf256_hw_kind = -1;
+
+#if defined(RUDP_GF256_X86) && (defined(__AVX2__) || defined(__SSSE3__))
+static void nextgen_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
+#if defined(_MSC_VER)
+  int regs[4] = {0, 0, 0, 0};
+  __cpuidex(regs, (int)leaf, (int)subleaf);
+  out[0] = (uint32_t)regs[0];
+  out[1] = (uint32_t)regs[1];
+  out[2] = (uint32_t)regs[2];
+  out[3] = (uint32_t)regs[3];
+#else
+  uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+  __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx);
+  out[0] = eax;
+  out[1] = ebx;
+  out[2] = ecx;
+  out[3] = edx;
+#endif
+}
+
+#if defined(__AVX2__)
+static uint64_t nextgen_xgetbv0(void) {
+#if defined(_MSC_VER)
+  return (uint64_t)_xgetbv(0);
+#else
+  uint32_t eax = 0U;
+  uint32_t edx = 0U;
+  __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0U));
+  return ((uint64_t)edx << 32U) | (uint64_t)eax;
+#endif
+}
+#endif
+#endif
+
+static int gf256_detect_hw_simd(void) {
+  const char *disable_env = getenv("ZCRUDP_DISABLE_SIMD");
+  if (disable_env != NULL && strcmp(disable_env, "1") == 0) {
+    return GF256_SIMD_SCALAR;
+  }
+#if defined(RUDP_GF256_X86) && defined(__AVX2__)
+  {
+    uint32_t regs[4] = {0U, 0U, 0U, 0U};
+    nextgen_cpuid(0U, 0U, regs);
+    if (regs[0] >= 7U) {
+      nextgen_cpuid(1U, 0U, regs);
+      /* Leaf 1 ECX bit 27: OSXSAVE; XCR0 bits 1..2 (XMM + YMM) */
+      if ((regs[2] & (1U << 27U)) != 0U &&
+          (nextgen_xgetbv0() & 6ULL) == 6ULL) {
+        nextgen_cpuid(7U, 0U, regs);
+        /* Leaf 7 EBX bit 5: AVX2 */
+        if ((regs[1] & (1U << 5U)) != 0U) {
+          return GF256_SIMD_AVX2;
+        }
+      }
+    }
+  }
+#elif defined(RUDP_GF256_X86) && defined(__SSSE3__)
+  {
+    uint32_t regs[4] = {0U, 0U, 0U, 0U};
+    nextgen_cpuid(0U, 0U, regs);
+    if (regs[0] >= 1U) {
+      nextgen_cpuid(1U, 0U, regs);
+      /* Leaf 1 ECX bit 9: SSSE3 */
+      if ((regs[2] & (1U << 9U)) != 0U) {
+        return GF256_SIMD_SSSE3;
+      }
+    }
+  }
+#elif defined(RUDP_GF256_AARCH64_NEON)
+  return GF256_SIMD_NEON;
+#endif
+  return GF256_SIMD_SCALAR;
+}
+
+static int gf256_active_simd(void) {
+  if (g_gf256_force_scalar != 0) {
+    return GF256_SIMD_SCALAR;
+  }
+  int kind = g_gf256_hw_kind;
+  if (kind < 0) {
+    kind = gf256_detect_hw_simd();
+    g_gf256_hw_kind = kind;
+  }
+  return kind;
+}
+
+void rudp_gf256_set_force_scalar(int force) {
+  g_gf256_force_scalar = (force != 0) ? 1 : 0;
+}
+
+const char *rudp_gf256_simd_name(void) {
+  switch (gf256_active_simd()) {
+  case GF256_SIMD_AVX2:
+    return "AVX2";
+  case GF256_SIMD_SSSE3:
+    return "SSSE3";
+  case GF256_SIMD_NEON:
+    return "NEON";
+  default:
+    return "SCALAR";
+  }
+}
+
 int rudp_gf256_xor_scaled(uint8_t *dst, const uint8_t *src, size_t len,
                           uint8_t coeff) {
   if (!dst || !src) {
@@ -1399,8 +1519,40 @@ int rudp_gf256_xor_scaled(uint8_t *dst, const uint8_t *src, size_t len,
   if (coeff == 0U || len == 0U) {
     return RUDP_OK;
   }
+  int simd = gf256_active_simd();
+  (void)simd;
+
   if (coeff == 1U) {
-    for (size_t i = 0U; i < len; ++i) {
+    size_t i = 0U;
+#if defined(RUDP_GF256_X86) && defined(__AVX2__)
+    if (simd == GF256_SIMD_AVX2) {
+      for (; i + 32U <= len; i += 32U) {
+        __m256i x =
+            _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+        __m256i d =
+            _mm256_loadu_si256((const __m256i *)(const void *)(dst + i));
+        _mm256_storeu_si256((__m256i *)(void *)(dst + i),
+                            _mm256_xor_si256(d, x));
+      }
+    }
+#elif defined(RUDP_GF256_X86) && defined(__SSSE3__)
+    if (simd == GF256_SIMD_SSSE3) {
+      for (; i + 16U <= len; i += 16U) {
+        __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
+        __m128i d = _mm_loadu_si128((const __m128i *)(const void *)(dst + i));
+        _mm_storeu_si128((__m128i *)(void *)(dst + i), _mm_xor_si128(d, x));
+      }
+    }
+#elif defined(RUDP_GF256_AARCH64_NEON)
+    if (simd == GF256_SIMD_NEON) {
+      for (; i + 16U <= len; i += 16U) {
+        uint8x16_t x = vld1q_u8(src + i);
+        uint8x16_t d = vld1q_u8(dst + i);
+        vst1q_u8(dst + i, veorq_u8(d, x));
+      }
+    }
+#endif
+    for (; i < len; ++i) {
       dst[i] ^= src[i];
     }
     return RUDP_OK;
@@ -1415,6 +1567,78 @@ int rudp_gf256_xor_scaled(uint8_t *dst, const uint8_t *src, size_t len,
     lo[n] = gf256_mul(n, coeff);
     hi[n] = gf256_mul((uint8_t)(n << 4U), coeff);
   }
+
+#if defined(RUDP_GF256_X86) && defined(__AVX2__)
+  if (simd == GF256_SIMD_AVX2 && len >= 32U) {
+    const __m128i lo128 = _mm_loadu_si128((const __m128i *)(const void *)lo);
+    const __m128i hi128 = _mm_loadu_si128((const __m128i *)(const void *)hi);
+    const __m256i v_lo = _mm256_broadcastsi128_si256(lo128);
+    const __m256i v_hi = _mm256_broadcastsi128_si256(hi128);
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    size_t i = 0U;
+    for (; i + 32U <= len; i += 32U) {
+      __m256i x =
+          _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+      __m256i d =
+          _mm256_loadu_si256((const __m256i *)(const void *)(dst + i));
+      __m256i x_lo = _mm256_and_si256(x, mask_lo);
+      __m256i x_hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_lo);
+      __m256i p_lo = _mm256_shuffle_epi8(v_lo, x_lo);
+      __m256i p_hi = _mm256_shuffle_epi8(v_hi, x_hi);
+      __m256i out = _mm256_xor_si256(d, _mm256_xor_si256(p_lo, p_hi));
+      _mm256_storeu_si256((__m256i *)(void *)(dst + i), out);
+    }
+    for (; i < len; ++i) {
+      uint8_t x = src[i];
+      dst[i] ^= (uint8_t)(lo[x & 0x0FU] ^ hi[x >> 4U]);
+    }
+    return RUDP_OK;
+  }
+#elif defined(RUDP_GF256_X86) && defined(__SSSE3__)
+  if (simd == GF256_SIMD_SSSE3 && len >= 16U) {
+    const __m128i v_lo = _mm_loadu_si128((const __m128i *)(const void *)lo);
+    const __m128i v_hi = _mm_loadu_si128((const __m128i *)(const void *)hi);
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    size_t i = 0U;
+    for (; i + 16U <= len; i += 16U) {
+      __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
+      __m128i d = _mm_loadu_si128((const __m128i *)(const void *)(dst + i));
+      __m128i x_lo = _mm_and_si128(x, mask_lo);
+      __m128i x_hi = _mm_and_si128(_mm_srli_epi16(x, 4), mask_lo);
+      __m128i p_lo = _mm_shuffle_epi8(v_lo, x_lo);
+      __m128i p_hi = _mm_shuffle_epi8(v_hi, x_hi);
+      __m128i out = _mm_xor_si128(d, _mm_xor_si128(p_lo, p_hi));
+      _mm_storeu_si128((__m128i *)(void *)(dst + i), out);
+    }
+    for (; i < len; ++i) {
+      uint8_t x = src[i];
+      dst[i] ^= (uint8_t)(lo[x & 0x0FU] ^ hi[x >> 4U]);
+    }
+    return RUDP_OK;
+  }
+#elif defined(RUDP_GF256_AARCH64_NEON)
+  if (simd == GF256_SIMD_NEON && len >= 16U) {
+    const uint8x16_t v_lo = vld1q_u8(lo);
+    const uint8x16_t v_hi = vld1q_u8(hi);
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0FU);
+    size_t i = 0U;
+    for (; i + 16U <= len; i += 16U) {
+      uint8x16_t x = vld1q_u8(src + i);
+      uint8x16_t d = vld1q_u8(dst + i);
+      uint8x16_t x_lo = vandq_u8(x, mask_lo);
+      uint8x16_t x_hi = vshrq_n_u8(x, 4);
+      uint8x16_t p_lo = vqtbl1q_u8(v_lo, x_lo);
+      uint8x16_t p_hi = vqtbl1q_u8(v_hi, x_hi);
+      uint8x16_t out = veorq_u8(d, veorq_u8(p_lo, p_hi));
+      vst1q_u8(dst + i, out);
+    }
+    for (; i < len; ++i) {
+      uint8_t x = src[i];
+      dst[i] ^= (uint8_t)(lo[x & 0x0FU] ^ hi[x >> 4U]);
+    }
+    return RUDP_OK;
+  }
+#endif
 
   if (len < 64U) {
     for (size_t i = 0U; i < len; ++i) {
@@ -1650,8 +1874,8 @@ int rudp_nextgen_transport_recv_datagram(
       }
       uint16_t cur_tail = ch->ctx.tail;
       uint16_t prev_tail = (uint16_t)t->prev_tx_acked[c];
-      uint16_t delta = (uint16_t)(cur_tail - prev_tail);
-      if (delta > 0U && delta <= RUDP_WINDOW_SIZE) {
+      uint16_t delta = (uint16_t)((cur_tail - prev_tail) & (RUDP_WINDOW_SIZE - 1U));
+      if (delta > 0U && delta < RUDP_WINDOW_SIZE) {
         acked_pkts += delta;
       }
       t->prev_tx_acked[c] = cur_tail;
@@ -1674,7 +1898,7 @@ int rudp_nextgen_transport_recv_datagram(
       } else if (acked_pkts > 0U) {
         uint64_t est = (uint64_t)acked_pkts * RUDP_WIRE_RECORD_SIZE + cid_len +
                        RUDP_WIRE_DATAGRAM_HEADER_SIZE +
-                       (t->use_crypto ? 16U : 0U);
+                       (t->use_crypto ? 24U : 0U);
         acked_bytes = (est > t->pacer.inflight_bytes) ? t->pacer.inflight_bytes
                                                       : (uint32_t)est;
       }
@@ -1693,8 +1917,12 @@ int rudp_nextgen_transport_recv_datagram(
       if (t->use_fec) {
         (void)rudp_sliding_fec_update_loss(&t->fec_tx, saw_loss);
       }
-    } else if (t->use_pacer && !any_inflight) {
-      t->pacer.inflight_bytes = 0U;
+    } else if (t->use_pacer) {
+      if (!any_inflight || acked_bytes >= t->pacer.inflight_bytes) {
+        t->pacer.inflight_bytes = 0U;
+      } else if (acked_bytes > 0U) {
+        t->pacer.inflight_bytes -= acked_bytes;
+      }
     }
   }
   return ret;
