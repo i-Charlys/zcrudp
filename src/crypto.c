@@ -566,10 +566,12 @@ int rudp_crypto_open(rudp_crypto_ctx_s *ctx, const uint8_t *aad, size_t aad_len,
   uint64_t pkt_seq = load64_be(in_wire);
   if (ctx->rx_initialized && pkt_seq <= ctx->rx_highest_nonce) {
     uint64_t diff = ctx->rx_highest_nonce - pkt_seq;
-    if (diff >= 64U) {
+    if (diff >= RUDP_CRYPTO_REPLAY_WINDOW) {
       return RUDP_ERR_AUTH;
     }
-    if ((ctx->rx_replay_bitmap >> diff) & UINT64_C(1)) {
+    uint32_t w = (uint32_t)((pkt_seq >> 6) & (RUDP_CRYPTO_REPLAY_WORDS - 1U));
+    uint32_t b = (uint32_t)(pkt_seq & 63U);
+    if ((ctx->rx_replay_bitmap[w] >> b) & UINT64_C(1)) {
       return RUDP_ERR_AUTH;
     }
   }
@@ -593,19 +595,29 @@ int rudp_crypto_open(rudp_crypto_ctx_s *ctx, const uint8_t *aad, size_t aad_len,
     return RUDP_ERR_AUTH;
   }
 
-  /* 3. Commit 64-packet sliding anti-replay window only after authentic decryption. */
+  /* 3. Commit 2048-packet sliding anti-replay window only after authentic decryption. */
+  uint32_t cur_w = (uint32_t)((pkt_seq >> 6) & (RUDP_CRYPTO_REPLAY_WORDS - 1U));
+  uint32_t cur_b = (uint32_t)(pkt_seq & 63U);
   if (!ctx->rx_initialized) {
     ctx->rx_initialized = 1U;
     ctx->rx_highest_nonce = pkt_seq;
-    ctx->rx_replay_bitmap = UINT64_C(1);
+    memset(ctx->rx_replay_bitmap, 0, sizeof(ctx->rx_replay_bitmap));
+    ctx->rx_replay_bitmap[cur_w] = (UINT64_C(1) << cur_b);
   } else if (pkt_seq > ctx->rx_highest_nonce) {
     uint64_t shift = pkt_seq - ctx->rx_highest_nonce;
-    ctx->rx_replay_bitmap =
-        (shift >= 64U) ? UINT64_C(1) : ((ctx->rx_replay_bitmap << shift) | UINT64_C(1));
+    if (shift >= RUDP_CRYPTO_REPLAY_WINDOW) {
+      memset(ctx->rx_replay_bitmap, 0, sizeof(ctx->rx_replay_bitmap));
+    } else {
+      for (uint64_t s = ctx->rx_highest_nonce + 1ULL; s < pkt_seq; ++s) {
+        uint32_t w = (uint32_t)((s >> 6) & (RUDP_CRYPTO_REPLAY_WORDS - 1U));
+        uint32_t b = (uint32_t)(s & 63U);
+        ctx->rx_replay_bitmap[w] &= ~(UINT64_C(1) << b);
+      }
+    }
+    ctx->rx_replay_bitmap[cur_w] |= (UINT64_C(1) << cur_b);
     ctx->rx_highest_nonce = pkt_seq;
   } else {
-    uint64_t diff = ctx->rx_highest_nonce - pkt_seq;
-    ctx->rx_replay_bitmap |= (UINT64_C(1) << diff);
+    ctx->rx_replay_bitmap[cur_w] |= (UINT64_C(1) << cur_b);
   }
 
   return (int)ct_len;

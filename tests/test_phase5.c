@@ -91,8 +91,27 @@ static void test_rfc8439_and_envelope(void) {
   assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[0], 36U, out,
                           sizeof(out)) == RUDP_ERR_AUTH);
 
-  /* Advance window to nonce 70: nonce 6 (< 70 - 63 = 7) is evicted, nonce 7 ok */
+  /* Advance across >64 nonces (out-of-order tolerated inside 2048 window), then test 2048 eviction */
   assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[70], 36U, out,
+                          sizeof(out)) == 12);
+  /* Packet 6 is still within the 2048-packet window -> accepted once, then replay rejected */
+  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[6], 36U, out,
+                          sizeof(out)) == 12);
+  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[6], 36U, out,
+                          sizeof(out)) == RUDP_ERR_AUTH);
+
+  /* Advance sender/receiver to nonce 2054: nonce 6 (< 2054 - 2047 = 7) is evicted, nonce 7 ok */
+  uint8_t pkt_2054[64];
+  uint8_t pkt_7[64];
+  memcpy(pkt_7, pkts[7], sizeof(pkt_7));
+  memset(pkt_2054, 0, sizeof(pkt_2054));
+  for (unsigned i = 80U; i <= 2054U; ++i) {
+    msg[8] = (uint8_t)(i & 0xFFU);
+    int slen = rudp_crypto_seal(&client, rfc_aad, 4U, msg, sizeof(msg), pkt_2054,
+                                sizeof(pkt_2054));
+    assert(slen == (int)(sizeof(msg) + RUDP_CRYPTO_OVERHEAD_BYTES));
+  }
+  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkt_2054, 36U, out,
                           sizeof(out)) == 12);
   rudp_crypto_ctx_s server_snapshot = server;
   assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[6], 36U, out,
@@ -100,12 +119,12 @@ static void test_rfc8439_and_envelope(void) {
   assert(memcmp(&server, &server_snapshot, sizeof(server)) == 0);
 
   /* Tampered ciphertext at valid unseen nonce 7 must not advance replay mask */
-  pkts[7][20] ^= 0x80U;
-  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[7], 36U, out,
+  pkt_7[20] ^= 0x80U;
+  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkt_7, 36U, out,
                           sizeof(out)) == RUDP_ERR_AUTH);
   assert(memcmp(&server, &server_snapshot, sizeof(server)) == 0);
-  pkts[7][20] ^= 0x80U;
-  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkts[7], 36U, out,
+  pkt_7[20] ^= 0x80U;
+  assert(rudp_crypto_open(&server, rfc_aad, 4U, pkt_7, 36U, out,
                           sizeof(out)) == 12);
 
   rudp_crypto_wipe(&client);
@@ -113,7 +132,7 @@ static void test_rfc8439_and_envelope(void) {
   for (size_t i = 0; i < sizeof(client.tx_key); ++i) {
     assert(client.tx_key[i] == 0U && server.rx_key[i] == 0U);
   }
-  puts("PASS: RFC 8439 ChaCha20-Poly1305, directional keys, 64-pkt anti-replay, zero-mutation auth");
+  puts("PASS: RFC 8439 ChaCha20-Poly1305, directional keys, 2048-pkt anti-replay, zero-mutation auth");
 }
 
 /* Custom hardware/OS AEAD vtable hook */

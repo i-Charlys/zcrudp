@@ -54,8 +54,11 @@ typedef struct {
   void *user_ctx;
 } rudp_aead_ops_s;
 
+#define RUDP_CRYPTO_REPLAY_WINDOW 2048U
+#define RUDP_CRYPTO_REPLAY_WORDS 32U
+
 /**
- * @brief Bidirectional AEAD + 64-packet anti-replay context for one peer session.
+ * @brief Bidirectional AEAD + 2048-packet anti-replay context for one peer session.
  */
 typedef struct {
   uint8_t tx_key[RUDP_CRYPTO_KEY_BYTES];
@@ -63,7 +66,7 @@ typedef struct {
   uint64_t session_id;
   uint64_t tx_nonce;
   uint64_t rx_highest_nonce;
-  uint64_t rx_replay_bitmap;
+  uint64_t rx_replay_bitmap[RUDP_CRYPTO_REPLAY_WORDS];
   rudp_aead_ops_s custom_ops;
   uint8_t tx_direction;
   uint8_t rx_direction;
@@ -134,7 +137,7 @@ RUDP_EXPORT int rudp_crypto_seal(rudp_crypto_ctx_s *ctx, const uint8_t *aad,
                                  size_t pt_len, uint8_t *out_wire, size_t max_out_len);
 
 /**
- * @brief Authenticates, checks the 64-packet anti-replay window, and decrypts a
+ * @brief Authenticates, checks the 2048-packet anti-replay window, and decrypts a
  *        sealed wire datagram. Never mutates @p ctx or @p out_plaintext on failure.
  *
  * @return Decrypted plaintext length (`in_wire_len - 24`), RUDP_ERR_AUTH on
