@@ -1,4 +1,5 @@
 #include "rudp_codec.h"
+#include "rudp_zcv_validator.h"
 
 int rudp_pack_datagram_header(const rudp_datagram_header_s *header, uint8_t *out_buf,
                               size_t max_len) {
@@ -77,33 +78,32 @@ int rudp_unpack_record(const uint8_t *in_buf, size_t in_len,
 int rudp_unpack_datagram(const uint8_t *in_buf, size_t in_len,
                          rudp_datagram_header_s *out_header, rudp_record_s *out_records,
                          size_t max_records) {
-  if (!in_buf || !out_header || in_len < RUDP_WIRE_DATAGRAM_HEADER_SIZE) {
+  if (!out_header) {
     return RUDP_ERR_INVALID_ARG;
   }
 
-  int ret = rudp_unpack_datagram_header(in_buf, in_len, out_header);
-  if (ret != RUDP_OK) {
-    return ret;
-  }
-
-  size_t expected_len = RUDP_WIRE_DATAGRAM_HEADER_SIZE +
-                        ((size_t)out_header->count * RUDP_WIRE_RECORD_SIZE);
-  if (in_len != expected_len) {
+  RudpZcvDatagramView view;
+  if (rudp_zcv_validate_datagram_view(in_buf, in_len, (uint8_t)RUDP_MAX_CHANNELS, &view) !=
+      RUDP_ZCV_OK) {
     return RUDP_ERR_INVALID_ARG;
   }
 
-  if (out_header->count > 0) {
-    if (!out_records || max_records < (size_t)out_header->count) {
-      return RUDP_ERR_INVALID_ARG;
-    }
+  if (view.count > 0U && (!out_records || max_records < (size_t)view.count)) {
+    return RUDP_ERR_INVALID_ARG;
+  }
 
-    for (uint8_t i = 0; i < out_header->count; i++) {
-      size_t offset =
-          RUDP_WIRE_DATAGRAM_HEADER_SIZE + ((size_t)i * RUDP_WIRE_RECORD_SIZE);
-      ret = rudp_unpack_record(in_buf + offset, in_len - offset, &out_records[i]);
-      if (ret != RUDP_OK) {
-        return ret;
-      }
+  *out_header = (rudp_datagram_header_s){
+      .ack = view.ack,
+      .ack_channel = view.ack_channel,
+      .count = view.count,
+  };
+
+  for (uint8_t i = 0U; i < view.count; i++) {
+    size_t offset =
+        RUDP_WIRE_DATAGRAM_HEADER_SIZE + ((size_t)i * RUDP_WIRE_RECORD_SIZE);
+    int ret = rudp_unpack_record(in_buf + offset, in_len - offset, &out_records[i]);
+    if (ret != RUDP_OK) {
+      return ret;
     }
   }
 

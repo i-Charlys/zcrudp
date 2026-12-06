@@ -462,6 +462,263 @@ RUDP_EXPORT int rudp_ackvec_decode_record(const rudp_record_s *rec,
 RUDP_EXPORT int rudp_ackvec_apply_to_pacer(const rudp_record_s *rec, rudp_pacer_s *pacer,
                                            uint32_t owd_us, uint32_t bytes_per_pkt);
 
+/* =========================================================================
+ * 8. Certified Streaming Primitives (zcmath P1-P5)
+ * ========================================================================= */
+
+/** P5: Strict 16-bit half-range serial comparator: 1 <= ((a - b) mod 65536) < 32768. */
+static inline bool rudp_seq_after_u16(uint16_t a, uint16_t b) {
+  uint16_t d = (uint16_t)((unsigned)a - (unsigned)b);
+  return (d != 0U) && (d < 0x8000U);
+}
+
+/** P5: Inclusive AckVec forward-gap bound: ((seq - expected) mod 65536) <= 32768. */
+static inline bool rudp_ackvec_gap_ok_u16(uint16_t seq, uint16_t expected) {
+  uint16_t gap = (uint16_t)((unsigned)seq - (unsigned)expected);
+  return gap <= 0x8000U;
+}
+
+/** P5: Validates 32-bit SACK bit offset = ((ack - tail_seq) mod 65536) + 1 + bit < rel_count <= 65. */
+static inline bool rudp_sack_offset_valid_u16(uint16_t ack, uint16_t tail_seq,
+                                              uint16_t rel_count, unsigned bit) {
+  if (bit >= 32U || rel_count > 65U) {
+    return false;
+  }
+  uint32_t base_offset = (uint32_t)(uint16_t)((unsigned)ack - (unsigned)tail_seq);
+  uint32_t offset = base_offset + 1U + (uint32_t)bit;
+  return offset < (uint32_t)rel_count;
+}
+
+/* ── P1: Time-Indexed Lower Convex Hull & Lyapunov-Krasovskii Pacer ─────── */
+
+#define RUDP_HULL_CAP 16U
+#define RUDP_HULL_WINDOW_US 10000000ULL
+#define RUDP_HULL_MAX_WINDOW_US 60000000ULL
+
+typedef struct {
+  uint64_t t_us;
+  uint32_t owd_us;
+  uint32_t _pad;
+} rudp_hull_pt_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_hull_pt_s) == 16U, "rudp_hull_pt_s must be 16 bytes");
+
+typedef struct {
+  rudp_hull_pt_s pts[RUDP_HULL_CAP];
+  uint64_t window_us;
+  uint64_t last_t_us;
+  int64_t est_drift_ppm;
+  uint32_t last_base_us;
+  uint32_t last_qdelay_us;
+  uint8_t head;
+  uint8_t count;
+  uint8_t initialized;
+  uint8_t _pad[5];
+} rudp_owd_hull_s;
+
+typedef struct {
+  rudp_pacer_s base;
+  rudp_owd_hull_s hull;
+  uint64_t lyap_v_prev;
+  uint32_t smooth_qdelay_us;
+  uint32_t prev_smooth_qdelay_us;
+  uint32_t deadband_us;
+  uint32_t _pad;
+} rudp_pacer_hull_s;
+
+RUDP_STATIC_ASSERT(offsetof(rudp_pacer_hull_s, base) == 0U,
+                   "rudp_pacer_s base must be first member of rudp_pacer_hull_s");
+
+RUDP_EXPORT int rudp_pacer_hull_init(rudp_pacer_hull_s *p, uint32_t initial_bps,
+                                     uint32_t min_bps, uint32_t max_bps,
+                                     uint32_t target_queue_us,
+                                     uint64_t hull_window_us, uint64_t now_us);
+RUDP_EXPORT int rudp_pacer_hull_on_owd(rudp_pacer_hull_s *p, uint64_t now_us,
+                                       uint32_t owd_us, uint32_t acked_bytes,
+                                       uint8_t ce_marked);
+RUDP_EXPORT bool rudp_pacer_hull_refill_and_can_send(rudp_pacer_hull_s *p,
+                                                     uint64_t now_us,
+                                                     uint32_t packet_bytes);
+RUDP_EXPORT int rudp_pacer_hull_consume(rudp_pacer_hull_s *p,
+                                        uint32_t packet_bytes);
+RUDP_EXPORT uint32_t rudp_pacer_hull_next_wait_us(const rudp_pacer_hull_s *p,
+                                                  uint32_t packet_bytes);
+RUDP_EXPORT int rudp_ackvec_apply_to_pacer_hull(const rudp_record_s *rec,
+                                                rudp_pacer_hull_s *p,
+                                                uint64_t now_us, uint32_t owd_us,
+                                                uint32_t bytes_per_pkt);
+
+/* ── P2: Online Integer Gilbert-Elliott Estimator & Cauchy Frame Allocator ─ */
+
+typedef struct {
+  uint64_t c_gg;
+  uint64_t c_gb;
+  uint64_t c_bg;
+  uint64_t c_bb;
+  uint64_t total_ce;
+  uint64_t total_pkts;
+  uint32_t p_loss_ppm;
+  uint32_t burst_len_q16;
+  uint32_t p_gb_q16;
+  uint32_t r_bg_q16;
+  uint8_t last_state;
+  uint8_t initialized;
+  uint8_t decay_shift;
+  uint8_t _pad[5];
+} rudp_ge_estimator_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_ge_estimator_s) == 72U,
+                   "rudp_ge_estimator_s must be 72 bytes");
+
+typedef struct {
+  uint32_t frame_id;
+  uint32_t media_budget_bps;
+  uint32_t wire_budget_bps;
+  uint32_t fail_prob_q30;
+  uint16_t k_src;
+  uint16_t r_parity;
+} rudp_fec_alloc_plan_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_fec_alloc_plan_s) == 20U,
+                   "rudp_fec_alloc_plan_s must be 20 bytes");
+
+RUDP_EXPORT int rudp_ge_init(rudp_ge_estimator_s *ge, uint8_t decay_shift);
+RUDP_EXPORT int rudp_ge_ingest_runs(rudp_ge_estimator_s *ge, const uint8_t *runs,
+                                    size_t run_count, uint16_t *out_acked,
+                                    uint16_t *out_ce);
+RUDP_EXPORT int rudp_ge_ingest_ackvec_record(rudp_ge_estimator_s *ge,
+                                             const rudp_record_s *rec,
+                                             uint16_t *out_acked,
+                                             uint16_t *out_ce);
+RUDP_EXPORT int rudp_fec_allocate_frame(const rudp_ge_estimator_s *ge,
+                                        uint32_t frame_id, uint16_t k_src,
+                                        uint16_t pkt_wire_bytes,
+                                        uint64_t rem_deadline_us,
+                                        uint32_t pacer_rate_bps,
+                                        uint32_t target_fail_q30,
+                                        uint16_t max_r,
+                                        rudp_fec_alloc_plan_s *out_plan);
+RUDP_EXPORT int rudp_fec_allocate_frame_closed_loop(
+    const rudp_ge_estimator_s *ge, uint32_t frame_id, uint16_t k_src,
+    uint16_t pkt_wire_bytes, uint64_t rem_deadline_us, uint32_t pacer_rate_bps,
+    uint32_t target_fail_q30, uint16_t max_r, rudp_fec_alloc_plan_s *out_plan);
+
+/* ── P3: Optimal Multi-Path Joint Cauchy FEC Splitting ───────────────────── */
+
+typedef struct {
+  uint32_t owd_us;
+  uint32_t rate_bps;
+  uint32_t marginal_loss_q30;
+  uint32_t cond_bad_loss_q30;
+  uint16_t max_pkts_cap;
+  uint16_t _pad;
+} rudp_mp_path_param_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_mp_path_param_s) == 20U,
+                   "rudp_mp_path_param_s must be 20 bytes");
+
+typedef struct {
+  uint32_t miss_prob_q30;
+  uint32_t overhead_q16;
+  uint16_t k1;
+  uint16_t r1;
+  uint16_t k2;
+  uint16_t r2;
+  uint16_t n1_max;
+  uint16_t n2_max;
+  uint8_t feasible;
+  uint8_t _pad[3];
+} rudp_mp_split_plan_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_mp_split_plan_s) == 24U,
+                   "rudp_mp_split_plan_s must be 24 bytes");
+
+RUDP_EXPORT int rudp_mp_optimize_split(
+    uint16_t k_src, uint16_t max_r_extra, uint16_t pkt_bytes,
+    uint64_t deadline_us, const rudp_mp_path_param_s *p1,
+    const rudp_mp_path_param_s *p2, uint32_t common_shock_q30,
+    uint32_t beta_q16, rudp_mp_split_plan_s *out_plan);
+RUDP_EXPORT int rudp_multipath_plan_cauchy_split(
+    const rudp_multipath_s *mp, uint8_t path1, uint8_t path2, uint16_t k_src,
+    uint16_t max_r_extra, uint16_t pkt_bytes, uint64_t deadline_us,
+    uint32_t rate1_bps, uint32_t rate2_bps, uint32_t common_shock_q30,
+    uint32_t beta_q16, rudp_mp_split_plan_s *out_plan);
+
+/* ── P4: 3-Class Token-Preemptive Scheduler & Intra-Only Frame Drop ─────── */
+
+#define RUDP_PRIO_CRITICAL 0U
+#define RUDP_PRIO_TELEMETRY 1U
+#define RUDP_PRIO_VIDEO 2U
+#define RUDP_NUM_CLASSES 3U
+
+typedef struct {
+  uint32_t link_rate_bps;
+  uint32_t video_rate_bps;
+  uint32_t wakeup_theta_us;
+  uint32_t crit_burst_bytes;
+  uint32_t crit_rate_bps;
+  uint32_t max_low_pkt_bytes;
+  uint32_t crit_reserve_bytes;
+  uint32_t max_tokens_bytes;
+} rudp_sched_config_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_sched_config_s) == 32U,
+                   "rudp_sched_config_s must be 32 bytes");
+
+typedef struct {
+  uint64_t deadline_us;
+  uint32_t frame_id;
+  uint16_t total_chunks;
+  uint16_t rem_chunks;
+  uint16_t chunk_wire_bytes;
+  uint16_t parity_margin;
+  uint16_t lost_chunks;
+  uint8_t active;
+  uint8_t _pad;
+} rudp_video_frame_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_video_frame_s) == 24U,
+                   "rudp_video_frame_s must be 24 bytes");
+
+typedef struct {
+  rudp_sched_config_s cfg;
+  rudp_video_frame_s video;
+  uint64_t tokens_q16;
+  uint64_t max_tokens_q16;
+  uint64_t last_us;
+  uint32_t last_frame_id;
+  uint32_t frames_dropped;
+  uint32_t crit_max_obs_delay_us;
+  uint16_t queued_pkts[RUDP_NUM_CLASSES];
+  uint16_t queued_bytes[RUDP_NUM_CLASSES];
+  uint8_t has_last_frame_id;
+  uint8_t _pad[7];
+} rudp_mixed_sched_s;
+
+RUDP_STATIC_ASSERT(sizeof(rudp_mixed_sched_s) == 112U,
+                   "rudp_mixed_sched_s must be 112 bytes");
+
+RUDP_EXPORT int rudp_mixed_sched_init(rudp_mixed_sched_s *s,
+                                      const rudp_sched_config_s *cfg,
+                                      uint64_t now_us);
+RUDP_EXPORT uint64_t rudp_mixed_sched_wc_delay_us(const rudp_sched_config_s *cfg);
+RUDP_EXPORT int rudp_mixed_sched_enqueue_crit(rudp_mixed_sched_s *s,
+                                              uint16_t pkt_bytes);
+RUDP_EXPORT int rudp_mixed_sched_enqueue_telem(rudp_mixed_sched_s *s,
+                                               uint16_t pkt_bytes);
+RUDP_EXPORT int rudp_mixed_sched_submit_video_frame(
+    rudp_mixed_sched_s *s, uint32_t frame_id, uint16_t chunks,
+    uint16_t chunk_wire_bytes, uint16_t parity_margin, uint64_t deadline_us,
+    uint64_t now_us);
+RUDP_EXPORT int rudp_mixed_sched_report_video_loss(rudp_mixed_sched_s *s,
+                                                   uint16_t lost_delta);
+RUDP_EXPORT bool rudp_mixed_sched_should_drop_video(const rudp_mixed_sched_s *s,
+                                                    uint64_t now_us);
+RUDP_EXPORT int rudp_mixed_sched_dispatch_next(rudp_mixed_sched_s *s,
+                                               uint64_t now_us,
+                                               uint8_t *out_class,
+                                               uint16_t *out_bytes);
+
 #ifdef __cplusplus
 }
 #endif

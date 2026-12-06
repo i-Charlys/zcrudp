@@ -2,6 +2,7 @@
 #include "rx_internal.h"
 #include "rudp_reliability.h"
 #include "rudp_codec.h"
+#include "rudp_zcv_validator.h"
 #include <string.h>
 
 static void apply_rtt_sample(rudp_channel_s *chan, uint32_t sample, uint32_t now) {
@@ -319,52 +320,37 @@ int rudp_session_process_datagram_ex(rudp_session_s *session, const uint8_t *in_
                                      size_t in_len, rudp_record_s *out_delivered,
                                      size_t max_delivered, bool timed, uint32_t now,
                                      rudp_stats_s *stats) {
-  if (!session || !in_buf || in_len < RUDP_WIRE_DATAGRAM_HEADER_SIZE) {
+  if (!session) {
     if (stats) {
       rudp_stat_inc(&stats->rx_malformed);
     }
     return RUDP_ERR_INVALID_ARG;
   }
 
-  rudp_datagram_header_s header;
-  int ret = rudp_unpack_datagram_header(in_buf, in_len, &header);
-  if (ret != RUDP_OK) {
-    if (stats) {
-      rudp_stat_inc(&stats->rx_malformed);
-    }
-    return ret;
-  }
-
-  if (header.ack_channel >= RUDP_MAX_CHANNELS) {
+  /* PASS 1A: Certified Zero-Copy Stateless Wire Validation */
+  RudpZcvDatagramView zcv_view;
+  if (rudp_zcv_validate_datagram_view(in_buf, in_len, (uint8_t)RUDP_MAX_CHANNELS,
+                                      &zcv_view) != RUDP_ZCV_OK) {
     if (stats) {
       rudp_stat_inc(&stats->rx_malformed);
     }
     return RUDP_ERR_INVALID_ARG;
   }
 
-  size_t expected_len =
-      RUDP_WIRE_DATAGRAM_HEADER_SIZE + ((size_t)header.count * RUDP_WIRE_RECORD_SIZE);
-  if (in_len != expected_len) {
-    if (stats) {
-      rudp_stat_inc(&stats->rx_malformed);
-    }
-    return RUDP_ERR_INVALID_ARG;
-  }
+  rudp_datagram_header_s header = {
+      .ack = zcv_view.ack,
+      .ack_channel = zcv_view.ack_channel,
+      .count = zcv_view.count,
+  };
 
-  /* PASS 1: Atomicity & Integrity Validation */
+  /* PASS 1B: Stateful Channel Capability, Storage & Delivery Buffer Validation */
   bool needs_delivery = false;
   for (uint8_t i = 0; i < header.count; i++) {
     size_t offset =
         RUDP_WIRE_DATAGRAM_HEADER_SIZE + ((size_t)i * RUDP_WIRE_RECORD_SIZE);
     rudp_record_s rec;
-    ret = rudp_unpack_record(in_buf + offset, in_len - offset, &rec);
-    if (ret != RUDP_OK || rec.channel_id >= RUDP_MAX_CHANNELS) {
-      if (stats) {
-        rudp_stat_inc(&stats->rx_malformed);
-      }
-      return RUDP_ERR_INVALID_ARG;
-    }
-    if ((rec.flags & ~RUDP_RECORD_VALID_FLAGS_MASK) != 0U) {
+    int ret = rudp_unpack_record(in_buf + offset, in_len - offset, &rec);
+    if (ret != RUDP_OK) {
       if (stats) {
         rudp_stat_inc(&stats->rx_malformed);
       }
@@ -374,36 +360,8 @@ int rudp_session_process_datagram_ex(rudp_session_s *session, const uint8_t *in_
     bool is_rel = (rec.flags & RUDP_RECORD_FLAG_RELIABLE) != 0U;
     bool is_fec = (rec.flags & RUDP_RECORD_FLAG_FEC_PARITY) != 0U;
     bool is_fwd = (rec.flags & RUDP_RECORD_FLAG_FWD_SEQ) != 0U;
-    bool is_ack_vec = (rec.flags & RUDP_RECORD_FLAG_ACK_VEC) != 0U;
-    bool has_req = (rec.flags & (RUDP_RECORD_FLAG_SREQ | RUDP_RECORD_FLAG_DREQ)) != 0U;
-    unsigned kind_count =
-        (unsigned)is_ack + (unsigned)is_rel + (unsigned)is_fec + (unsigned)is_fwd;
-    bool valid_flags = false;
-    if (is_ack) {
-      valid_flags = (kind_count == 1U) && !has_req;
-    } else if (is_rel) {
-      valid_flags = (kind_count == 1U) && !is_ack_vec;
-    } else if (is_fec) {
-      valid_flags = (rec.flags == RUDP_RECORD_FLAG_FEC_PARITY);
-    } else if (is_fwd) {
-      valid_flags = (rec.flags == RUDP_RECORD_FLAG_FWD_SEQ);
-    } else {
-      valid_flags = (rec.flags & ~(uint8_t)RUDP_RECORD_FLAG_SREQ) == 0U;
-    }
-    if (!valid_flags) {
-      if (stats) {
-        rudp_stat_inc(&stats->rx_malformed);
-      }
-      return RUDP_ERR_INVALID_ARG;
-    }
     if ((is_rel || is_fec || is_fwd) &&
         !(session->channels[rec.channel_id].flags & RUDP_CHANNEL_FLAG_RELIABLE)) {
-      if (stats) {
-        rudp_stat_inc(&stats->rx_malformed);
-      }
-      return RUDP_ERR_INVALID_ARG;
-    }
-    if (is_fec && (rec.seq_num & 1U) != 0U) {
       if (stats) {
         rudp_stat_inc(&stats->rx_malformed);
       }

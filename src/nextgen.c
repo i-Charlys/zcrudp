@@ -1,5 +1,12 @@
 #include "rudp_nextgen.h"
 #include "rudp_codec.h"
+#include "rudp_crypto.h"
+#include "rudp_zcv_validator.h"
+#include "zcmath_vendor/zcrudp_pacer_hull.h"
+#include "zcmath_vendor/zcrudp_fec_ge.h"
+#include "zcmath_vendor/zcrudp_multipath_fec.h"
+#include "zcmath_vendor/zcrudp_mixed_scheduler.h"
+#include "zcmath_vendor/zcrudp_dma_wrap.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -892,7 +899,7 @@ int rudp_sliding_fec_rx_init(rudp_sliding_fec_rx_s *rx, uint8_t window_w) {
 }
 
 static inline bool fec_seq_after(uint16_t a, uint16_t b) {
-  return (int16_t)(a - b) > 0;
+  return zcrudp_seq_after(a, b);
 }
 
 int rudp_sliding_fec_rx_source(rudp_sliding_fec_rx_s *rx, uint16_t seq,
@@ -1677,14 +1684,6 @@ static void nextgen_write_u64_le(uint8_t out[8], uint64_t v) {
   }
 }
 
-static uint64_t nextgen_read_u64_le(const uint8_t in[8]) {
-  uint64_t v = 0ULL;
-  for (unsigned i = 0U; i < 8U; ++i) {
-    v |= ((uint64_t)in[i]) << (i * 8U);
-  }
-  return v;
-}
-
 int rudp_nextgen_transport_init(rudp_nextgen_transport_s *t,
                                 rudp_session_s *session,
                                 const rudp_nextgen_crypto_s *crypto,
@@ -1830,19 +1829,25 @@ int rudp_nextgen_transport_recv_datagram(
     rudp_nextgen_transport_s *t, const uint8_t *in_buf, size_t in_len,
     rudp_record_s *out_delivered, size_t max_delivered, uint64_t now_us,
     rudp_stats_s *stats, uint8_t rx_path_id) {
-  if (!t || !t->session || !in_buf) {
+  if (!t || !t->session) {
+    if (stats && stats->rx_malformed < UINT32_MAX) {
+      stats->rx_malformed++;
+    }
+    return RUDP_ERR_INVALID_ARG;
+  }
+  RudpZcvStatus zcv = rudp_zcv_validate_nextgen_envelope(
+      in_buf, in_len, t->use_cid != 0U, t->connection_id, t->use_crypto != 0U,
+      RUDP_CRYPTO_OVERHEAD_BYTES);
+  if (zcv == RUDP_ZCV_ERR_BAD_MAGIC) {
+    return RUDP_ERR_AUTH;
+  }
+  if (zcv != RUDP_ZCV_OK) {
+    if (stats && stats->rx_malformed < UINT32_MAX) {
+      stats->rx_malformed++;
+    }
     return RUDP_ERR_INVALID_ARG;
   }
   size_t cid_len = t->use_cid ? RUDP_NEXTGEN_CID_WIRE_BYTES : 0U;
-  if (in_len < cid_len + RUDP_WIRE_DATAGRAM_HEADER_SIZE) {
-    return RUDP_ERR_INVALID_ARG;
-  }
-  if (t->use_cid) {
-    uint64_t pkt_cid = nextgen_read_u64_le(in_buf);
-    if (pkt_cid != t->connection_id) {
-      return RUDP_ERR_AUTH;
-    }
-  }
 
   uint8_t pt_buf[RUDP_NEXTGEN_MTU_BYTES + 128U];
   const uint8_t *pt = in_buf + cid_len;
@@ -2004,7 +2009,7 @@ int rudp_ackvec_record(rudp_ackvec_s *vec, uint16_t seq, uint8_t state) {
   }
   uint16_t exp = (uint16_t)(vec->base_seq + vec->total_span);
   uint16_t gap = (uint16_t)(seq - exp);
-  if (gap > 32768U) {
+  if (!zcrudp_ackvec_gap_ok(seq, exp)) {
     return RUDP_ERR_OUT_OF_WINDOW;
   }
   if (gap > 0U) {
@@ -2099,4 +2104,364 @@ int rudp_ackvec_apply_to_pacer(const rudp_record_s *rec, rudp_pacer_s *pacer,
   uint32_t acked_bytes = (uint32_t)s.acked_count * bytes_per_pkt;
   uint8_t ce = (s.ecn_ce_count > 0U) ? 1U : 0U;
   return rudp_pacer_on_owd_sample(pacer, owd_us, acked_bytes, ce);
+}
+
+/* =========================================================================
+ * 8. Certified Streaming Primitives (zcmath P1-P5)
+ * ========================================================================= */
+
+RUDP_STATIC_ASSERT(sizeof(rudp_pacer_s) == sizeof(zcrudp_compat_pacer_s),
+                   "rudp_pacer_s ABI mismatch vs zcrudp_compat_pacer_s");
+RUDP_STATIC_ASSERT(sizeof(rudp_owd_hull_s) == sizeof(zcrudp_owd_hull_s),
+                   "rudp_owd_hull_s ABI mismatch vs zcrudp_owd_hull_s");
+RUDP_STATIC_ASSERT(sizeof(rudp_pacer_hull_s) == sizeof(zcrudp_pacer_hull_s),
+                   "rudp_pacer_hull_s ABI mismatch vs zcrudp_pacer_hull_s");
+RUDP_STATIC_ASSERT(sizeof(rudp_ge_estimator_s) == sizeof(zcrudp_ge_estimator_s),
+                   "rudp_ge_estimator_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_fec_alloc_plan_s) == sizeof(zcrudp_fec_alloc_plan_s),
+                   "rudp_fec_alloc_plan_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_mp_path_param_s) == sizeof(zcrudp_mp_path_param_s),
+                   "rudp_mp_path_param_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_mp_split_plan_s) == sizeof(zcrudp_mp_split_plan_s),
+                   "rudp_mp_split_plan_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_sched_config_s) == sizeof(zcrudp_sched_config_s),
+                   "rudp_sched_config_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_video_frame_s) == sizeof(zcrudp_video_frame_s),
+                   "rudp_video_frame_s ABI mismatch");
+RUDP_STATIC_ASSERT(sizeof(rudp_mixed_sched_s) == sizeof(zcrudp_mixed_sched_s),
+                   "rudp_mixed_sched_s ABI mismatch");
+
+int rudp_pacer_hull_init(rudp_pacer_hull_s *p, uint32_t initial_bps,
+                         uint32_t min_bps, uint32_t max_bps,
+                         uint32_t target_queue_us, uint64_t hull_window_us,
+                         uint64_t now_us) {
+  if (!p) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_pacer_hull_s vp;
+  int rc = zcrudp_pacer_hull_init(&vp, initial_bps, min_bps, max_bps,
+                                  target_queue_us, now_us);
+  if (rc != ZCRUDP_OK) {
+    return rc;
+  }
+  if (hull_window_us > 0ULL) {
+    rc = zcrudp_hull_init(&vp.hull, hull_window_us);
+    if (rc != ZCRUDP_OK) {
+      return rc;
+    }
+  }
+  memcpy(p, &vp, sizeof(*p));
+  return RUDP_OK;
+}
+
+int rudp_pacer_hull_on_owd(rudp_pacer_hull_s *p, uint64_t now_us,
+                           uint32_t owd_us, uint32_t acked_bytes,
+                           uint8_t ce_marked) {
+  if (!p) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_pacer_hull_s vp;
+  memcpy(&vp, p, sizeof(vp));
+  int rc = zcrudp_pacer_hull_on_owd(&vp, now_us, owd_us, acked_bytes, ce_marked);
+  if (rc == ZCRUDP_OK) {
+    memcpy(p, &vp, sizeof(*p));
+  }
+  return rc;
+}
+
+bool rudp_pacer_hull_refill_and_can_send(rudp_pacer_hull_s *p, uint64_t now_us,
+                                         uint32_t packet_bytes) {
+  if (!p) {
+    return false;
+  }
+  zcrudp_pacer_hull_s vp;
+  memcpy(&vp, p, sizeof(vp));
+  bool ok = zcrudp_pacer_hull_refill_can_send(&vp, now_us, packet_bytes);
+  memcpy(p, &vp, sizeof(*p));
+  return ok;
+}
+
+int rudp_pacer_hull_consume(rudp_pacer_hull_s *p, uint32_t packet_bytes) {
+  if (!p) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_pacer_hull_s vp;
+  memcpy(&vp, p, sizeof(vp));
+  int rc = zcrudp_pacer_hull_consume(&vp, packet_bytes);
+  if (rc == ZCRUDP_OK) {
+    memcpy(p, &vp, sizeof(*p));
+  }
+  return rc;
+}
+
+uint32_t rudp_pacer_hull_next_wait_us(const rudp_pacer_hull_s *p,
+                                      uint32_t packet_bytes) {
+  if (!p) {
+    return UINT32_MAX;
+  }
+  return rudp_pacer_next_wait_us(&p->base, packet_bytes);
+}
+
+int rudp_ackvec_apply_to_pacer_hull(const rudp_record_s *rec,
+                                    rudp_pacer_hull_s *p, uint64_t now_us,
+                                    uint32_t owd_us, uint32_t bytes_per_pkt) {
+  if (!rec || !p) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  rudp_ackvec_summary_s s;
+  int rc = rudp_ackvec_decode_record(rec, &s);
+  if (rc != RUDP_OK) {
+    return rc;
+  }
+  uint32_t acked_bytes = (uint32_t)s.acked_count * bytes_per_pkt;
+  uint8_t ce = (s.ecn_ce_count > 0U) ? 1U : 0U;
+  return rudp_pacer_hull_on_owd(p, now_us, owd_us, acked_bytes, ce);
+}
+
+int rudp_ge_init(rudp_ge_estimator_s *ge, uint8_t decay_shift) {
+  if (!ge) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_ge_estimator_s vge;
+  int rc = zcrudp_ge_init(&vge, decay_shift);
+  if (rc == 0) {
+    memcpy(ge, &vge, sizeof(*ge));
+  }
+  return rc;
+}
+
+int rudp_ge_ingest_runs(rudp_ge_estimator_s *ge, const uint8_t *runs,
+                        size_t run_count, uint16_t *out_acked,
+                        uint16_t *out_ce) {
+  if (!ge) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_ge_estimator_s vge;
+  memcpy(&vge, ge, sizeof(vge));
+  zcrudp_ackvec_counts_s counts;
+  int rc = zcrudp_ge_ingest_ackvec_runs(&vge, runs, run_count, &counts);
+  if (rc == 0) {
+    memcpy(ge, &vge, sizeof(*ge));
+    if (out_acked) {
+      *out_acked = counts.acked_count;
+    }
+    if (out_ce) {
+      *out_ce = counts.ecn_ce_count;
+    }
+  }
+  return rc;
+}
+
+int rudp_ge_ingest_ackvec_record(rudp_ge_estimator_s *ge,
+                                 const rudp_record_s *rec, uint16_t *out_acked,
+                                 uint16_t *out_ce) {
+  if (!ge || !rec) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  rudp_ackvec_summary_s s;
+  int rc = rudp_ackvec_decode_record(rec, &s);
+  if (rc != RUDP_OK) {
+    return rc;
+  }
+  return rudp_ge_ingest_runs(ge, s.runs, s.run_count, out_acked, out_ce);
+}
+
+int rudp_fec_allocate_frame(const rudp_ge_estimator_s *ge, uint32_t frame_id,
+                            uint16_t k_src, uint16_t pkt_wire_bytes,
+                            uint64_t rem_deadline_us, uint32_t pacer_rate_bps,
+                            uint32_t target_fail_q30, uint16_t max_r,
+                            rudp_fec_alloc_plan_s *out_plan) {
+  if (!ge || !out_plan) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_ge_estimator_s vge;
+  memcpy(&vge, ge, sizeof(vge));
+  zcrudp_fec_alloc_plan_s vplan;
+  int rc = zcrudp_fec_allocate_frame(&vge, frame_id, k_src, pkt_wire_bytes,
+                                     rem_deadline_us, pacer_rate_bps,
+                                     target_fail_q30, max_r, &vplan);
+  memcpy(out_plan, &vplan, sizeof(*out_plan));
+  return rc;
+}
+
+int rudp_fec_allocate_frame_closed_loop(
+    const rudp_ge_estimator_s *ge, uint32_t frame_id, uint16_t k_src,
+    uint16_t pkt_wire_bytes, uint64_t rem_deadline_us, uint32_t pacer_rate_bps,
+    uint32_t target_fail_q30, uint16_t max_r, rudp_fec_alloc_plan_s *out_plan) {
+  if (!ge || !out_plan) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_ge_estimator_s vge;
+  memcpy(&vge, ge, sizeof(vge));
+  zcrudp_fec_alloc_plan_s vplan;
+  int rc = zcrudp_fec_allocate_frame_closed_loop(
+      &vge, frame_id, k_src, pkt_wire_bytes, rem_deadline_us, pacer_rate_bps,
+      target_fail_q30, max_r, &vplan);
+  memcpy(out_plan, &vplan, sizeof(*out_plan));
+  return rc;
+}
+
+int rudp_mp_optimize_split(uint16_t k_src, uint16_t max_r_extra,
+                           uint16_t pkt_bytes, uint64_t deadline_us,
+                           const rudp_mp_path_param_s *p1,
+                           const rudp_mp_path_param_s *p2,
+                           uint32_t common_shock_q30, uint32_t beta_q16,
+                           rudp_mp_split_plan_s *out_plan) {
+  if (!p1 || !p2 || !out_plan) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mp_path_param_s vp1, vp2;
+  memcpy(&vp1, p1, sizeof(vp1));
+  memcpy(&vp2, p2, sizeof(vp2));
+  zcrudp_mp_split_plan_s vplan;
+  int rc = zcrudp_mp_optimize_split(k_src, pkt_bytes, deadline_us, &vp1, &vp2,
+                                    common_shock_q30, max_r_extra, beta_q16,
+                                    &vplan);
+  memcpy(out_plan, &vplan, sizeof(*out_plan));
+  return rc;
+}
+
+static void mp_build_path_param(const rudp_path_state_s *st, uint32_t rate_bps,
+                                rudp_mp_path_param_s *out) {
+  memset(out, 0, sizeof(*out));
+  uint32_t rtt = (st->srtt_ms > 0U) ? st->srtt_ms : 1U;
+  out->owd_us = rtt * 500U;
+  out->rate_bps = rate_bps;
+  uint32_t loss_pm = (st->loss_permille > 1000U) ? 1000U : st->loss_permille;
+  uint32_t marg = (uint32_t)(((uint64_t)loss_pm * (uint64_t)ZCRUDP_MP_Q30_ONE) /
+                             1000ULL);
+  uint32_t floor_q30 = ZCRUDP_MP_Q30_ONE / 4U;
+  uint64_t dbl = (uint64_t)marg * 2ULL;
+  uint32_t bad = (dbl > (uint64_t)floor_q30) ? (uint32_t)dbl : floor_q30;
+  if (bad > ZCRUDP_MP_Q30_ONE) {
+    bad = ZCRUDP_MP_Q30_ONE;
+  }
+  out->marginal_loss_q30 = marg;
+  out->cond_bad_loss_q30 = bad;
+}
+
+int rudp_multipath_plan_cauchy_split(
+    const rudp_multipath_s *mp, uint8_t path1, uint8_t path2, uint16_t k_src,
+    uint16_t max_r_extra, uint16_t pkt_bytes, uint64_t deadline_us,
+    uint32_t rate1_bps, uint32_t rate2_bps, uint32_t common_shock_q30,
+    uint32_t beta_q16, rudp_mp_split_plan_s *out_plan) {
+  if (!mp || !out_plan || path1 >= RUDP_MAX_PATHS || path2 >= RUDP_MAX_PATHS ||
+      path1 == path2) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  if (!mp->paths[path1].active || !mp->paths[path2].active) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  rudp_mp_path_param_s p1, p2;
+  mp_build_path_param(&mp->paths[path1], rate1_bps, &p1);
+  mp_build_path_param(&mp->paths[path2], rate2_bps, &p2);
+  return rudp_mp_optimize_split(k_src, max_r_extra, pkt_bytes, deadline_us, &p1,
+                                &p2, common_shock_q30, beta_q16, out_plan);
+}
+
+int rudp_mixed_sched_init(rudp_mixed_sched_s *s, const rudp_sched_config_s *cfg,
+                          uint64_t now_us) {
+  if (!s || !cfg) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_sched_config_s vcfg;
+  memcpy(&vcfg, cfg, sizeof(vcfg));
+  zcrudp_mixed_sched_s vs;
+  int rc = zcrudp_mixed_sched_init(&vs, &vcfg, now_us);
+  if (rc == 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
+}
+
+uint64_t rudp_mixed_sched_wc_delay_us(const rudp_sched_config_s *cfg) {
+  if (!cfg) {
+    return UINT64_MAX;
+  }
+  zcrudp_sched_config_s vcfg;
+  memcpy(&vcfg, cfg, sizeof(vcfg));
+  return zcrudp_mixed_sched_wc_delay_us(&vcfg);
+}
+
+int rudp_mixed_sched_enqueue_crit(rudp_mixed_sched_s *s, uint16_t pkt_bytes) {
+  if (!s) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  int rc = zcrudp_mixed_sched_enqueue_crit(&vs, pkt_bytes);
+  if (rc == 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
+}
+
+int rudp_mixed_sched_enqueue_telem(rudp_mixed_sched_s *s, uint16_t pkt_bytes) {
+  if (!s) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  int rc = zcrudp_mixed_sched_enqueue_telem(&vs, pkt_bytes);
+  if (rc == 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
+}
+
+int rudp_mixed_sched_submit_video_frame(rudp_mixed_sched_s *s,
+                                        uint32_t frame_id, uint16_t chunks,
+                                        uint16_t chunk_wire_bytes,
+                                        uint16_t parity_margin,
+                                        uint64_t deadline_us, uint64_t now_us) {
+  if (!s) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  int rc = zcrudp_mixed_sched_submit_video_frame(
+      &vs, frame_id, chunks, chunk_wire_bytes, parity_margin, deadline_us,
+      now_us);
+  if (rc == 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
+}
+
+int rudp_mixed_sched_report_video_loss(rudp_mixed_sched_s *s,
+                                       uint16_t lost_delta) {
+  if (!s) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  int rc = zcrudp_mixed_sched_report_video_loss(&vs, lost_delta);
+  if (rc == 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
+}
+
+bool rudp_mixed_sched_should_drop_video(const rudp_mixed_sched_s *s,
+                                        uint64_t now_us) {
+  if (!s) {
+    return false;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  return zcrudp_mixed_sched_should_drop_video(&vs, now_us);
+}
+
+int rudp_mixed_sched_dispatch_next(rudp_mixed_sched_s *s, uint64_t now_us,
+                                   uint8_t *out_class, uint16_t *out_bytes) {
+  if (!s || !out_class || !out_bytes) {
+    return RUDP_ERR_INVALID_ARG;
+  }
+  zcrudp_mixed_sched_s vs;
+  memcpy(&vs, s, sizeof(vs));
+  int rc = zcrudp_mixed_sched_dispatch_next(&vs, now_us, out_class, out_bytes);
+  if (rc >= 0) {
+    memcpy(s, &vs, sizeof(*s));
+  }
+  return rc;
 }
