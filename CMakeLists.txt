@@ -13,12 +13,43 @@ string(TOUPPER "${ZCRUDP_SIMD}" zcrudp_simd_mode)
 set(ZCRUDP_SIMD_FLAGS "")
 set(ZCRUDP_SIMD_DEFS "")
 if(zcrudp_simd_mode STREQUAL "AUTO")
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(_zcrudp_host_has_avx2 FALSE)
+  if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+      file(STRINGS "/proc/cpuinfo" _zcrudp_avx2_lines REGEX "^flags[ \t]*:.*[ \t]avx2([ \t]|$)")
+      if(_zcrudp_avx2_lines)
+        set(_zcrudp_host_has_avx2 TRUE)
+      endif()
+    elseif(APPLE)
+      execute_process(COMMAND sysctl -n hw.optional.avx2_0 OUTPUT_VARIABLE _zcrudp_mac_avx2 OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(_zcrudp_mac_avx2 STREQUAL "1")
+        set(_zcrudp_host_has_avx2 TRUE)
+      endif()
+    elseif(WIN32)
+      include(CheckCSourceRuns)
+      check_c_source_runs("
+        #include <intrin.h>
+        int main(void) {
+          int info[4] = {0};
+          __cpuid(info, 0);
+          if (info[0] < 7) return 1;
+          __cpuidex(info, 7, 0);
+          return (info[1] & (1 << 5)) ? 0 : 1;
+        }
+      " _zcrudp_win_avx2)
+      if(_zcrudp_win_avx2)
+        set(_zcrudp_host_has_avx2 TRUE)
+      endif()
+    endif()
+  endif()
+  if(_zcrudp_host_has_avx2)
     if(MSVC)
       set(ZCRUDP_SIMD_FLAGS /arch:AVX2)
     elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
       set(ZCRUDP_SIMD_FLAGS -mavx2)
     endif()
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    message(STATUS "zcrudp: host CPU lacks AVX2 (or cross-compiling) — building portable x86_64 (SSE2)")
   endif()
 elseif(zcrudp_simd_mode STREQUAL "AVX2")
   if(MSVC)
