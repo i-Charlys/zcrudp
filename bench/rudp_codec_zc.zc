@@ -1,0 +1,112 @@
+// Canonical ZC port of zcrudp's wire codec (`src/codec.c`) — zero heap, zero raw{}.
+
+struct RudpDatagramHdr {
+    ack: u16,
+    ack_channel: u8,
+    count: u8,
+}
+
+struct RudpRecord {
+    channel_id: u8,
+    flags: u8,
+    seq_num: u16,
+    p_type: u8,
+    p_flags: u8,
+    p_value: u16,
+}
+
+fn pack_hdr(h: RudpDatagramHdr, out_buf: u8[]) -> i32 {
+    guard out_buf.len >= 4 else { return -1 }
+    guard u32(h.ack_channel) < 8 else { return -1 }
+    out_buf[0] = u8((u32(h.ack) >> 8) & 255)
+    out_buf[1] = u8(u32(h.ack) & 255)
+    out_buf[2] = h.ack_channel
+    out_buf[3] = h.count
+    return 4
+}
+
+fn unpack_hdr(in_buf: const u8[]) -> ?RudpDatagramHdr {
+    guard in_buf.len >= 4 else { return None }
+    ack_v := u16((u32(in_buf[0]) << 8) | u32(in_buf[1]))
+    return Some(RudpDatagramHdr {
+        ack: ack_v,
+        ack_channel: in_buf[2],
+        count: in_buf[3],
+    })
+}
+
+fn pack_rec(r: RudpRecord, out_buf: u8[]) -> i32 {
+    guard out_buf.len >= 8 else { return -1 }
+    guard u32(r.channel_id) < 8 else { return -1 }
+    out_buf[0] = r.channel_id
+    out_buf[1] = r.flags
+    out_buf[2] = u8((u32(r.seq_num) >> 8) & 255)
+    out_buf[3] = u8(u32(r.seq_num) & 255)
+    out_buf[4] = r.p_type
+    out_buf[5] = r.p_flags
+    out_buf[6] = u8((u32(r.p_value) >> 8) & 255)
+    out_buf[7] = u8(u32(r.p_value) & 255)
+    return 8
+}
+
+fn unpack_rec(in_buf: const u8[]) -> ?RudpRecord {
+    guard in_buf.len >= 8 else { return None }
+    seq_v := u16((u32(in_buf[2]) << 8) | u32(in_buf[3]))
+    val_v := u16((u32(in_buf[6]) << 8) | u32(in_buf[7]))
+    return Some(RudpRecord {
+        channel_id: in_buf[0],
+        flags: in_buf[1],
+        seq_num: seq_v,
+        p_type: in_buf[4],
+        p_flags: in_buf[5],
+        p_value: val_v,
+    })
+}
+
+pub fn bench_codec(iters: u32) -> u32 {
+    hdr_buf: [u8; 4] := [0, 0, 0, 0]
+    rec_buf: [u8; 8] := [0, 0, 0, 0, 0, 0, 0, 0]
+    acc: u32 := 0
+    for i in 0..iters {
+        h := RudpDatagramHdr {
+            ack: u16(i & 65535),
+            ack_channel: u8(i & 3),
+            count: 1,
+        }
+        r := RudpRecord {
+            channel_id: u8((i + 1) & 3),
+            flags: u8(i & 15),
+            seq_num: u16((i * 3) & 65535),
+            p_type: u8((i + 2) & 7),
+            p_flags: u8(i & 1),
+            p_value: u16((i * 7 + 5) & 65535),
+        }
+        _ := pack_hdr(h, hdr_buf)
+        _ := pack_rec(r, rec_buf)
+        uh := unpack_hdr(hdr_buf)
+        ur := unpack_rec(rec_buf)
+        switch uh {
+            Some(hv) => {
+                acc = acc + u32(hv.ack) + u32(hv.ack_channel)
+            }
+            None => {}
+        }
+        switch ur {
+            Some(rv) => {
+                acc = acc + u32(rv.seq_num) + u32(rv.p_value)
+            }
+            None => {}
+        }
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    chk := bench_codec(2000000)
+    // Print checksum in a deterministic way via exit-independent stdout?
+    // Return 0 if checksum matches the exact C11 reference value.
+    if chk == 2549277824u32 {
+        return 0
+    }
+    return 1
+}
